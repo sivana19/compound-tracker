@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -27,11 +28,26 @@ type PayBillRequest struct {
 	TxReference string `json:"tx_reference" binding:"required"`
 }
 
+type Expense struct {
+	ID          int     `json:"id"`
+	Category    string  `json:"category" binding:"required,oneof=guards water garbage maintenance"`
+	Description string  `json:"description" binding:"required"`
+	Amount      float64 `json:"amount" binding:"required,gt=0"`
+	Month       string  `json:"month" binding:"required"`
+}
+
+type SummaryResponse struct {
+	TotalCollected   float64 `json:"total_collected"`
+	TotalSpent       float64 `json:"total_spent"`
+	RemainingBalance float64 `json:"remaining_balance"`
+}
+
 func main() {
 	units := []Unit{
 		{ID: 1, Block: "Block A", RoomNumber: "101", ResidentName: "Abebe Kebede"},
 	}
 	bills := []Bill{}
+	expenses := []Expense{}
 
 	r := gin.Default()
 
@@ -94,6 +110,12 @@ func main() {
 			return
 		}
 
+		req.TxReference = strings.TrimSpace(req.TxReference)
+		if req.TxReference == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "tx_reference cannot be blank"})
+			return
+		}
+
 		for _, b := range bills {
 			if b.TxReference == req.TxReference {
 				c.JSON(http.StatusConflict, gin.H{"error": "transaction reference already used"})
@@ -116,6 +138,51 @@ func main() {
 		}
 
 		c.JSON(http.StatusNotFound, gin.H{"error": "bill not found"})
+	})
+
+	r.GET("/expenses", func(c *gin.Context) {
+		c.JSON(http.StatusOK, expenses)
+	})
+
+	r.POST("/expenses", func(c *gin.Context) {
+		var newExpense Expense
+		if err := c.ShouldBindJSON(&newExpense); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+
+		newExpense.Description = strings.TrimSpace(newExpense.Description)
+		newExpense.Month = strings.TrimSpace(newExpense.Month)
+		if newExpense.Description == "" || newExpense.Month == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "description and month cannot be blank"})
+			return
+		}
+
+		newExpense.ID = len(expenses) + 1
+		expenses = append(expenses, newExpense)
+		c.JSON(http.StatusCreated, newExpense)
+	})
+
+	r.GET("/summary", func(c *gin.Context) {
+		var totalCollected float64
+		for _, b := range bills {
+			if b.Status == "paid" {
+				totalCollected += b.AmountDue
+			}
+		}
+
+		var totalSpent float64
+		for _, e := range expenses {
+			totalSpent += e.Amount
+		}
+
+		summary := SummaryResponse{
+			TotalCollected:   totalCollected,
+			TotalSpent:       totalSpent,
+			RemainingBalance: totalCollected - totalSpent,
+		}
+
+		c.JSON(http.StatusOK, summary)
 	})
 
 	r.Run(":8080")
