@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 )
 
 type Unit struct {
@@ -43,15 +46,46 @@ type SummaryResponse struct {
 }
 
 func main() {
-	units := []Unit{
-		{ID: 1, Block: "Block A", RoomNumber: "101", ResidentName: "Abebe Kebede"},
+	pool, err := connectDB()
+	if err != nil {
+		log.Fatalf("database setup failed: %v", err)
 	}
-	bills := []Bill{}
+	defer pool.Close()
+	log.Println("Connected to PostgreSQL")
+
 	expenses := []Expense{}
 
 	r := gin.Default()
 
 	r.GET("/units", func(c *gin.Context) {
+		rows, err := pool.Query(
+			c.Request.Context(),
+			`SELECT id, block, room_number, resident_name FROM units ORDER BY id ASC`,
+		)
+		if err != nil {
+			log.Printf("query units error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch units"})
+			return
+		}
+		defer rows.Close()
+
+		units := []Unit{}
+		for rows.Next() {
+			var u Unit
+			if err := rows.Scan(&u.ID, &u.Block, &u.RoomNumber, &u.ResidentName); err != nil {
+				log.Printf("scan unit error: %v", err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read unit"})
+				return
+			}
+			units = append(units, u)
+		}
+
+		if err := rows.Err(); err != nil {
+			log.Printf("iterate units error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "error reading units"})
+			return
+		}
+
 		c.JSON(http.StatusOK, units)
 	})
 
@@ -62,12 +96,67 @@ func main() {
 			return
 		}
 
-		newUnit.ID = len(units) + 1
-		units = append(units, newUnit)
+		newUnit.Block = strings.TrimSpace(newUnit.Block)
+		newUnit.RoomNumber = strings.TrimSpace(newUnit.RoomNumber)
+		newUnit.ResidentName = strings.TrimSpace(newUnit.ResidentName)
+		if newUnit.Block == "" || newUnit.RoomNumber == "" || newUnit.ResidentName == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "block, room_number, and resident_name cannot be blank"})
+			return
+		}
+
+		err := pool.QueryRow(
+			c.Request.Context(),
+			`INSERT INTO units (block, room_number, resident_name)
+			 VALUES ($1, $2, $3)
+			 RETURNING id`,
+			newUnit.Block,
+			newUnit.RoomNumber,
+			newUnit.ResidentName,
+		).Scan(&newUnit.ID)
+		if err != nil {
+			if isDuplicateKey(err) {
+				c.JSON(http.StatusConflict, gin.H{"error": "unit with this block and room_number already exists"})
+				return
+			}
+			log.Printf("insert unit error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create unit"})
+			return
+		}
+
 		c.JSON(http.StatusCreated, newUnit)
 	})
 
 	r.GET("/bills", func(c *gin.Context) {
+		rows, err := pool.Query(
+			c.Request.Context(),
+			`SELECT id, unit_id, month, amount_due, status, COALESCE(tx_reference, '')
+			 FROM bills
+			 ORDER BY id ASC`,
+		)
+		if err != nil {
+			log.Printf("query bills error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch bills"})
+			return
+		}
+		defer rows.Close()
+
+		bills := []Bill{}
+		for rows.Next() {
+			var b Bill
+			if err := rows.Scan(&b.ID, &b.UnitID, &b.Month, &b.AmountDue, &b.Status, &b.TxReference); err != nil {
+				log.Printf("scan bill error: %v", err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read bill"})
+				return
+			}
+			bills = append(bills, b)
+		}
+
+		if err := rows.Err(); err != nil {
+			log.Printf("iterate bills error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "error reading bills"})
+			return
+		}
+
 		c.JSON(http.StatusOK, bills)
 	})
 
@@ -78,22 +167,32 @@ func main() {
 			return
 		}
 
-		unitExists := false
-		for _, u := range units {
-			if u.ID == newBill.UnitID {
-				unitExists = true
-				break
-			}
-		}
-
-		if !unitExists {
-			c.JSON(http.StatusNotFound, gin.H{"error": "unit not found"})
+		newBill.Month = strings.TrimSpace(newBill.Month)
+		if newBill.Month == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "month cannot be blank"})
 			return
 		}
 
-		newBill.ID = len(bills) + 1
-		newBill.Status = "unpaid"
-		bills = append(bills, newBill)
+		err := pool.QueryRow(
+			c.Request.Context(),
+			`INSERT INTO bills (unit_id, month, amount_due)
+			 VALUES ($1, $2, $3)
+			 RETURNING id, status`,
+			newBill.UnitID,
+			newBill.Month,
+			newBill.AmountDue,
+		).Scan(&newBill.ID, &newBill.Status)
+		if err != nil {
+			if isForeignKeyViolation(err) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "unit not found"})
+				return
+			}
+			log.Printf("insert bill error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create bill"})
+			return
+		}
+
+		newBill.TxReference = ""
 		c.JSON(http.StatusCreated, newBill)
 	})
 
@@ -116,28 +215,53 @@ func main() {
 			return
 		}
 
-		for _, b := range bills {
-			if b.TxReference == req.TxReference {
+		var updated Bill
+		err = pool.QueryRow(
+			c.Request.Context(),
+			`UPDATE bills
+			 SET status = 'paid', tx_reference = $1
+			 WHERE id = $2 AND status = 'unpaid'
+			 RETURNING id, unit_id, month, amount_due, status, tx_reference`,
+			req.TxReference,
+			id,
+		).Scan(
+			&updated.ID,
+			&updated.UnitID,
+			&updated.Month,
+			&updated.AmountDue,
+			&updated.Status,
+			&updated.TxReference,
+		)
+		if err != nil {
+			if isDuplicateKey(err) {
 				c.JSON(http.StatusConflict, gin.H{"error": "transaction reference already used"})
 				return
 			}
-		}
-
-		for i := range bills {
-			if bills[i].ID == id {
-				if bills[i].Status == "paid" {
-					c.JSON(http.StatusConflict, gin.H{"error": "bill is already paid"})
+			if errors.Is(err, pgx.ErrNoRows) {
+				var billExists bool
+				checkErr := pool.QueryRow(
+					c.Request.Context(),
+					`SELECT EXISTS (SELECT 1 FROM bills WHERE id = $1)`,
+					id,
+				).Scan(&billExists)
+				if checkErr != nil {
+					log.Printf("check bill exists error: %v", checkErr)
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify bill"})
 					return
 				}
-
-				bills[i].Status = "paid"
-				bills[i].TxReference = req.TxReference
-				c.JSON(http.StatusOK, bills[i])
+				if !billExists {
+					c.JSON(http.StatusNotFound, gin.H{"error": "bill not found"})
+					return
+				}
+				c.JSON(http.StatusConflict, gin.H{"error": "bill is already paid"})
 				return
 			}
+			log.Printf("pay bill error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to pay bill"})
+			return
 		}
 
-		c.JSON(http.StatusNotFound, gin.H{"error": "bill not found"})
+		c.JSON(http.StatusOK, updated)
 	})
 
 	r.GET("/expenses", func(c *gin.Context) {
@@ -165,10 +289,14 @@ func main() {
 
 	r.GET("/summary", func(c *gin.Context) {
 		var totalCollected float64
-		for _, b := range bills {
-			if b.Status == "paid" {
-				totalCollected += b.AmountDue
-			}
+		err := pool.QueryRow(
+			c.Request.Context(),
+			`SELECT COALESCE(SUM(amount_due), 0) FROM bills WHERE status = 'paid'`,
+		).Scan(&totalCollected)
+		if err != nil {
+			log.Printf("summary collected error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to calculate summary"})
+			return
 		}
 
 		var totalSpent float64
