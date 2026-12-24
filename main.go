@@ -40,6 +40,7 @@ type Expense struct {
 }
 
 type SummaryResponse struct {
+	Month            string  `json:"month,omitempty"`
 	TotalCollected   float64 `json:"total_collected"`
 	TotalSpent       float64 `json:"total_spent"`
 	RemainingBalance float64 `json:"remaining_balance"`
@@ -125,11 +126,15 @@ func main() {
 	})
 
 	r.GET("/bills", func(c *gin.Context) {
+		month := strings.TrimSpace(c.Query("month"))
+
 		rows, err := pool.Query(
 			c.Request.Context(),
 			`SELECT id, unit_id, month, amount_due, status, COALESCE(tx_reference, '')
 			 FROM bills
+			 WHERE ($1 = '' OR month = $1)
 			 ORDER BY id ASC`,
+			month,
 		)
 		if err != nil {
 			log.Printf("query bills error: %v", err)
@@ -263,11 +268,15 @@ func main() {
 	})
 
 	r.GET("/expenses", func(c *gin.Context) {
+		month := strings.TrimSpace(c.Query("month"))
+
 		rows, err := pool.Query(
 			c.Request.Context(),
 			`SELECT id, category, description, amount, month
 			 FROM expenses
+			 WHERE ($1 = '' OR month = $1)
 			 ORDER BY id ASC`,
+			month,
 		)
 		if err != nil {
 			log.Printf("query expenses error: %v", err)
@@ -330,10 +339,15 @@ func main() {
 	})
 
 	r.GET("/summary", func(c *gin.Context) {
+		month := strings.TrimSpace(c.Query("month"))
+
 		var totalCollected float64
 		err := pool.QueryRow(
 			c.Request.Context(),
-			`SELECT COALESCE(SUM(amount_due), 0) FROM bills WHERE status = 'paid'`,
+			`SELECT COALESCE(SUM(amount_due), 0)
+			 FROM bills
+			 WHERE status = 'paid' AND ($1 = '' OR month = $1)`,
+			month,
 		).Scan(&totalCollected)
 		if err != nil {
 			log.Printf("summary collected error: %v", err)
@@ -344,7 +358,10 @@ func main() {
 		var totalSpent float64
 		err = pool.QueryRow(
 			c.Request.Context(),
-			`SELECT COALESCE(SUM(amount), 0) FROM expenses`,
+			`SELECT COALESCE(SUM(amount), 0)
+			 FROM expenses
+			 WHERE ($1 = '' OR month = $1)`,
+			month,
 		).Scan(&totalSpent)
 		if err != nil {
 			log.Printf("summary spent error: %v", err)
@@ -353,6 +370,7 @@ func main() {
 		}
 
 		summary := SummaryResponse{
+			Month:            month,
 			TotalCollected:   totalCollected,
 			TotalSpent:       totalSpent,
 			RemainingBalance: totalCollected - totalSpent,
