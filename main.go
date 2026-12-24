@@ -53,8 +53,6 @@ func main() {
 	defer pool.Close()
 	log.Println("Connected to PostgreSQL")
 
-	expenses := []Expense{}
-
 	r := gin.Default()
 
 	r.GET("/units", func(c *gin.Context) {
@@ -265,6 +263,36 @@ func main() {
 	})
 
 	r.GET("/expenses", func(c *gin.Context) {
+		rows, err := pool.Query(
+			c.Request.Context(),
+			`SELECT id, category, description, amount, month
+			 FROM expenses
+			 ORDER BY id ASC`,
+		)
+		if err != nil {
+			log.Printf("query expenses error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch expenses"})
+			return
+		}
+		defer rows.Close()
+
+		expenses := []Expense{}
+		for rows.Next() {
+			var e Expense
+			if err := rows.Scan(&e.ID, &e.Category, &e.Description, &e.Amount, &e.Month); err != nil {
+				log.Printf("scan expense error: %v", err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read expense"})
+				return
+			}
+			expenses = append(expenses, e)
+		}
+
+		if err := rows.Err(); err != nil {
+			log.Printf("iterate expenses error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "error reading expenses"})
+			return
+		}
+
 		c.JSON(http.StatusOK, expenses)
 	})
 
@@ -282,8 +310,22 @@ func main() {
 			return
 		}
 
-		newExpense.ID = len(expenses) + 1
-		expenses = append(expenses, newExpense)
+		err := pool.QueryRow(
+			c.Request.Context(),
+			`INSERT INTO expenses (category, description, amount, month)
+			 VALUES ($1, $2, $3, $4)
+			 RETURNING id`,
+			newExpense.Category,
+			newExpense.Description,
+			newExpense.Amount,
+			newExpense.Month,
+		).Scan(&newExpense.ID)
+		if err != nil {
+			log.Printf("insert expense error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create expense"})
+			return
+		}
+
 		c.JSON(http.StatusCreated, newExpense)
 	})
 
@@ -300,8 +342,14 @@ func main() {
 		}
 
 		var totalSpent float64
-		for _, e := range expenses {
-			totalSpent += e.Amount
+		err = pool.QueryRow(
+			c.Request.Context(),
+			`SELECT COALESCE(SUM(amount), 0) FROM expenses`,
+		).Scan(&totalSpent)
+		if err != nil {
+			log.Printf("summary spent error: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to calculate summary"})
+			return
 		}
 
 		summary := SummaryResponse{
