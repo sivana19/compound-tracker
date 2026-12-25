@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict OKNMyQU6QiItd5P25w4ekfHzvtSOfZA4oXFQY5yCZL3e8WVEUjIi9NPH2vfjIsq
+\restrict GMaXtVNjvJG4mknYydRzqVWvEa9pIEMZ1IESlnBy7fupa4YfSqagRqweVBTrs46
 
 -- Dumped from database version 18.6
 -- Dumped by pg_dump version 18.6
@@ -199,5 +199,5 @@ ALTER TABLE ONLY public.bills
 -- PostgreSQL database dump complete
 --
 
-\unrestrict OKNMyQU6QiItd5P25w4ekfHzvtSOfZA4oXFQY5yCZL3e8WVEUjIi9NPH2vfjIsq
+\unrestrict GMaXtVNjvJG4mknYydRzqVWvEa9pIEMZ1IESlnBy7fupa4YfSqagRqweVBTrs46
 
